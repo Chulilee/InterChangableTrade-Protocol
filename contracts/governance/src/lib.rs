@@ -2,8 +2,14 @@
 #![allow(clippy::too_many_arguments)]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN, Env,
+    String, Symbol, Vec,
 };
+
+/// Maximum byte length of an optional on-chain proposal description.
+/// Longer proposal documents should be hosted off-chain and committed to via
+/// `description_hash` (SHA-256).
+pub const MAX_DESCRIPTION_BYTES: u32 = 1024;
 
 /// Event symbols (max 9 chars for `symbol_short!`). Past-tense, snake_case.
 const EVT_PROPOSAL_CREATED: Symbol = symbol_short!("proposed");
@@ -38,7 +44,10 @@ pub enum ProposalState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProposalMetadata {
     pub proposer: Address,
-    pub description: Symbol,
+    /// Optional short on-chain title/summary or description (max `MAX_DESCRIPTION_BYTES` bytes).
+    pub description: Option<String>,
+    /// SHA-256 hash of the canonical proposal description text (stored off-chain or on-chain).
+    pub description_hash: BytesN<32>,
     pub target: Symbol,
     pub value: i128,
     pub start_time: u64,
@@ -75,6 +84,8 @@ pub enum Error {
     InvalidQuorum = 12,
     NotQueued = 13,
     InvalidTimeRange = 14,
+    DescriptionTooLong = 15,
+    InvalidDescriptionHash = 16,
 }
 
 #[contract]
@@ -101,10 +112,17 @@ impl Governance {
         Ok(())
     }
 
+    /// Create a new governance proposal.
+    ///
+    /// `description_hash` commits to the canonical proposal text (SHA-256) so
+    /// voters and indexers can fetch arbitrary-length off-chain text and verify
+    /// its integrity against on-chain state. `description` may optionally carry
+    /// a bounded on-chain summary or full text up to `MAX_DESCRIPTION_BYTES`.
     pub fn propose(
         env: Env,
         proposer: Address,
-        description: Symbol,
+        description: Option<String>,
+        description_hash: BytesN<32>,
         target: Symbol,
         value: i128,
         start_time: u64,
@@ -115,6 +133,14 @@ impl Governance {
     ) -> Result<u64, Error> {
         proposer.require_auth();
         Self::validate_address(&env, &proposer)?;
+        if let Some(ref text) = description {
+            if text.len() > MAX_DESCRIPTION_BYTES {
+                return Err(Error::DescriptionTooLong);
+            }
+        }
+        if description_hash == BytesN::from_array(&env, &[0u8; 32]) {
+            return Err(Error::InvalidDescriptionHash);
+        }
         if quorum == 0 {
             return Err(Error::InvalidQuorum);
         }
@@ -128,7 +154,8 @@ impl Governance {
         let proposal_id = Self::next_proposal_id(&env);
         let metadata = ProposalMetadata {
             proposer: proposer.clone(),
-            description: description.clone(),
+            description,
+            description_hash: description_hash.clone(),
             target: target.clone(),
             value,
             start_time,
@@ -160,7 +187,7 @@ impl Governance {
                 EVT_PROPOSAL_CREATED,
                 proposal_id,
                 proposer,
-                description,
+                description_hash,
                 target,
                 value,
             ),
@@ -306,6 +333,23 @@ impl Governance {
 
     pub fn get_proposal(env: Env, proposal_id: u64) -> Result<ProposalMetadata, Error> {
         Self::get_metadata(&env, proposal_id)
+    }
+
+    /// Return the 32-byte SHA-256 description hash committed for `proposal_id`.
+    pub fn get_description_hash(env: Env, proposal_id: u64) -> Result<BytesN<32>, Error> {
+        Ok(Self::get_metadata(&env, proposal_id)?.description_hash)
+    }
+
+    /// Verify that `description_bytes` hashes (SHA-256) to the stored
+    /// `description_hash` for `proposal_id`.
+    pub fn verify_description(
+        env: Env,
+        proposal_id: u64,
+        description_bytes: Bytes,
+    ) -> Result<bool, Error> {
+        let expected = Self::get_metadata(&env, proposal_id)?.description_hash;
+        let actual: BytesN<32> = env.crypto().sha256(&description_bytes).into();
+        Ok(actual == expected)
     }
 
     pub fn get_state(env: Env, proposal_id: u64) -> Result<ProposalState, Error> {
