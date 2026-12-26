@@ -24,7 +24,7 @@ use matching_engine::{MatchingEngine, MatchingEngineClient, OrderSide};
 use soroban_sdk::{
     symbol_short,
     testutils::{Address as _, Ledger},
-    token, Address, Env,
+    token, Address, BytesN, Env,
 };
 use trade_settlement::{TradeSettlement, TradeSettlementClient};
 
@@ -226,9 +226,11 @@ fn governance_fixture() -> (Env, GovernanceClient<'static>, Address) {
 
 fn open_proposal(env: &Env, client: &GovernanceClient) -> u64 {
     let proposer = Address::generate(env);
+    let description_hash = BytesN::from_array(env, &[1u8; 32]);
     client.propose(
         &proposer,
-        &symbol_short!("feestoreq"),
+        &None,
+        &description_hash,
         &symbol_short!("fee"),
         &100,     // value
         &10,      // start_time
