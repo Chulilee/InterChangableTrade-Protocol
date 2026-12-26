@@ -1,7 +1,10 @@
 #![cfg(test)]
 
 use super::*;
-use soroban_sdk::{testutils::Address as _, token, Address, Env};
+use soroban_sdk::{
+    testutils::{Address as _, Events},
+    token, Address, Env, IntoVal, TryFromVal,
+};
 
 struct Fixture {
     env: Env,
@@ -51,6 +54,7 @@ fn fund_pulls_tokens_into_escrow() {
 
     let e = f.client.get(&1);
     assert_eq!(e.amount, 500);
+    assert_eq!(e.released, 0);
     assert_eq!(e.state, State::Funded);
 
     // The deposit actually moved: buyer paid, the contract holds the funds.
@@ -93,6 +97,7 @@ fn release_pays_seller() {
 
     let e = f.client.release(&1);
     assert_eq!(e.state, State::Released);
+    assert_eq!(e.released, 500);
 
     // The funds left the contract and landed with the seller.
     let token_client = token::Client::new(&f.env, &f.token);
@@ -109,6 +114,7 @@ fn refund_returns_to_buyer() {
 
     let e = f.client.refund(&1);
     assert_eq!(e.state, State::Refunded);
+    assert_eq!(e.released, 0);
 
     // The funds came back to the buyer; the contract holds nothing.
     let token_client = token::Client::new(&f.env, &f.token);
@@ -143,4 +149,150 @@ fn fund_rejects_zero_trade_id() {
 
     // No escrow record should be created for an invalid trade id.
     assert_eq!(f.client.try_get(&0), Err(Ok(Error::EscrowNotFound)));
+}
+
+#[test]
+fn two_partial_releases_then_residual_release() {
+    let f = setup();
+    f.token_admin.mint(&f.buyer, &1000);
+    let token_client = token::Client::new(&f.env, &f.token);
+
+    f.client.fund(&7, &f.buyer, &f.seller, &f.token, &1000);
+
+    // Lot 1: release 300 of 1000.
+    let after_lot1 = f.client.release_partial(&7, &300);
+    // Capture events right after `release_partial` (subsequent contract calls reset `env.events().all()`).
+    let events_lot1 = f.env.events().all();
+    assert_eq!(after_lot1.amount, 1000);
+    assert_eq!(after_lot1.released, 300);
+    assert_eq!(after_lot1.state, State::Funded);
+    assert_eq!(token_client.balance(&f.seller), 300);
+    assert_eq!(token_client.balance(&f.contract_id), 700);
+
+    // Verify partial release event payload `(trade_id, amount, released_total)`.
+    let (_, topics, data) = events_lot1.last().unwrap();
+    let expected_topics = (EVT_PARTIAL_RELEASED, 7u64).into_val(&f.env);
+    assert_eq!(topics, expected_topics);
+    let decoded = <(u64, i128, i128)>::try_from_val(&f.env, &data).unwrap();
+    assert_eq!(decoded, (7u64, 300i128, 300i128));
+
+    // Lot 2: release another 450 (cumulative 750 of 1000).
+    let after_lot2 = f.client.release_partial(&7, &450);
+    let events_lot2 = f.env.events().all();
+    assert_eq!(after_lot2.released, 750);
+    assert_eq!(after_lot2.state, State::Funded);
+    assert_eq!(token_client.balance(&f.seller), 750);
+    assert_eq!(token_client.balance(&f.contract_id), 250);
+
+    let (_, _, data2) = events_lot2.last().unwrap();
+    let decoded2 = <(u64, i128, i128)>::try_from_val(&f.env, &data2).unwrap();
+    assert_eq!(decoded2, (7u64, 450i128, 750i128));
+
+    // Residual: full `release()` acts as release-remaining (250).
+    let final_escrow = f.client.release(&7);
+    assert_eq!(final_escrow.released, 1000);
+    assert_eq!(final_escrow.state, State::Released);
+    assert_eq!(token_client.balance(&f.seller), 1000);
+    assert_eq!(token_client.balance(&f.contract_id), 0);
+
+    // Stored escrow reflects the completed release.
+    let fetched = f.client.get(&7);
+    assert_eq!(fetched.released, 1000);
+    assert_eq!(fetched.state, State::Released);
+
+    // Subsequent release or refund attempts are rejected.
+    assert_eq!(f.client.try_release(&7), Err(Ok(Error::NotFunded)));
+    assert_eq!(
+        f.client.try_release_partial(&7, &1),
+        Err(Ok(Error::NotFunded))
+    );
+    assert_eq!(f.client.try_refund(&7), Err(Ok(Error::NotFunded)));
+}
+
+#[test]
+fn partial_release_exact_remaining_transitions_to_released() {
+    let f = setup();
+    f.token_admin.mint(&f.buyer, &400);
+    let token_client = token::Client::new(&f.env, &f.token);
+
+    f.client.fund(&8, &f.buyer, &f.seller, &f.token, &400);
+    let first = f.client.release_partial(&8, &150);
+    assert_eq!(first.state, State::Funded);
+    assert_eq!(first.released, 150);
+
+    let done = f.client.release_partial(&8, &250);
+    assert_eq!(done.state, State::Released);
+    assert_eq!(done.released, 400);
+    assert_eq!(token_client.balance(&f.seller), 400);
+    assert_eq!(token_client.balance(&f.contract_id), 0);
+
+    assert_eq!(
+        f.client.try_release_partial(&8, &1),
+        Err(Ok(Error::NotFunded))
+    );
+    assert_eq!(f.client.try_refund(&8), Err(Ok(Error::NotFunded)));
+}
+
+#[test]
+fn over_release_and_non_positive_partial_release_rejected() {
+    let f = setup();
+    f.token_admin.mint(&f.buyer, &500);
+    let token_client = token::Client::new(&f.env, &f.token);
+
+    f.client.fund(&9, &f.buyer, &f.seller, &f.token, &500);
+    f.client.release_partial(&9, &300);
+
+    // Zero and negative amounts are rejected.
+    assert_eq!(
+        f.client.try_release_partial(&9, &0),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(
+        f.client.try_release_partial(&9, &-50),
+        Err(Ok(Error::InvalidAmount))
+    );
+
+    // Exceeding the 200 remaining is rejected without mutating state or balances.
+    assert_eq!(
+        f.client.try_release_partial(&9, &201),
+        Err(Ok(Error::ExceedsRemaining))
+    );
+    let e = f.client.get(&9);
+    assert_eq!(e.released, 300);
+    assert_eq!(e.state, State::Funded);
+    assert_eq!(token_client.balance(&f.seller), 300);
+    assert_eq!(token_client.balance(&f.contract_id), 200);
+}
+
+#[test]
+fn interleaved_refund_after_partial_release_rejected() {
+    let f = setup();
+    f.token_admin.mint(&f.buyer, &600);
+    let token_client = token::Client::new(&f.env, &f.token);
+
+    f.client.fund(&10, &f.buyer, &f.seller, &f.token, &600);
+    f.client.release_partial(&10, &200);
+
+    // Attempting to refund once partial releases have started is rejected.
+    assert_eq!(
+        f.client.try_refund(&10),
+        Err(Ok(Error::AlreadyPartiallyReleased))
+    );
+
+    // State and balances remain intact so the remaining 400 can still be released.
+    let e = f.client.get(&10);
+    assert_eq!(e.state, State::Funded);
+    assert_eq!(e.released, 200);
+    assert_eq!(token_client.balance(&f.buyer), 0);
+    assert_eq!(token_client.balance(&f.seller), 200);
+    assert_eq!(token_client.balance(&f.contract_id), 400);
+
+    let done = f.client.release(&10);
+    assert_eq!(done.state, State::Released);
+    assert_eq!(done.released, 600);
+    assert_eq!(token_client.balance(&f.seller), 600);
+    assert_eq!(token_client.balance(&f.contract_id), 0);
+
+    // Post-release refund is also rejected.
+    assert_eq!(f.client.try_refund(&10), Err(Ok(Error::NotFunded)));
 }
